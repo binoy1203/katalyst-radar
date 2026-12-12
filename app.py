@@ -1,6 +1,9 @@
 """
-Katalyst Judgment Radar v5 Final
-Google-first approach for all courts. Liberal classification. Wide searches.
+Katalyst Judgment Radar v6
+Google search via Serper with an automatic Google News fallback, NSE exchange
+announcements read directly from NSE's published RSS feeds, a frequent feeds
+run so no RSS item scrolls off between sweeps, and a source health monitor
+that puts a warning on the dashboard whenever a source stops returning results.
 """
 
 import os
@@ -12,7 +15,7 @@ import time
 import re
 import threading
 from datetime import datetime, timedelta
-from urllib.parse import urljoin
+from urllib.parse import urljoin, quote_plus
 
 import requests
 import feedparser
@@ -20,17 +23,39 @@ from flask import Flask, jsonify, request
 from apscheduler.schedulers.background import BackgroundScheduler
 
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-CLAUDE_MODEL = "claude-haiku-4-5-20251001"
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "radar.db"))
 SWEEP_INTERVAL_HOURS = int(os.environ.get("SWEEP_INTERVAL_HOURS", "12"))
+# Feeds run (RSS + NSE announcements + SEBI pages) every 2 hours at :20 UTC,
+# which includes 18:20 UTC = 23:50 IST, just before NSE's daily feed resets.
+FEEDS_RUN_HOURS = os.environ.get("FEEDS_RUN_HOURS", "*/2")
+RSS_MAX_AGE_DAYS = int(os.environ.get("RSS_MAX_AGE_DAYS", "4"))
+SOURCE_CHECK_COOLDOWN_MIN = 30
 PORT = int(os.environ.get("PORT", "8080"))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("radar")
 app = Flask(__name__)
 HEADERS = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+FEED_HEADERS = dict(HEADERS, Accept="application/rss+xml, application/atom+xml, application/xml;q=0.9, text/xml;q=0.9, */*;q=0.5")
 sweep_running = False
 sweep_lock = threading.Lock()
+check_lock = threading.Lock()
+
+# State of the run in progress (one run at a time, guarded by sweep_lock).
+RUN = {}
+
+
+def db():
+    return sqlite3.connect(DB_PATH, timeout=30)
+
+
+def norm_title(title):
+    """Lower-case, publisher suffix and punctuation removed, for duplicate detection across sources."""
+    t = (title or "").lower()
+    t = re.sub(r"\s+[-|]\s+[^-|]{2,40}$", "", t)  # " - Mint", " | Business Standard"
+    t = re.sub(r"[^a-z0-9 ]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def init_db():
@@ -40,7 +65,7 @@ def init_db():
             os.makedirs(db_dir, exist_ok=True)
         except OSError as e:
             logger.error("Could not create DB directory %s: %s", db_dir, e)
-    conn = sqlite3.connect(DB_PATH)
+    conn = db()
     conn.execute("""CREATE TABLE IF NOT EXISTS judgments (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, court TEXT, date_decided TEXT,
         date_fetched TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT,
@@ -49,25 +74,97 @@ def init_db():
     conn.execute("""CREATE TABLE IF NOT EXISTS sweep_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT, sweep_time TEXT NOT NULL,
         source TEXT NOT NULL, results_fetched INTEGER, results_relevant INTEGER, errors TEXT)""")
+    # Every item ever classified (relevant or not), so nothing is paid for twice.
+    conn.execute("""CREATE TABLE IF NOT EXISTS seen (
+        id TEXT PRIMARY KEY, norm_title TEXT, source TEXT, relevant INTEGER, seen_at TEXT)""")
+    # One row per sweep or feeds run.
+    conn.execute("""CREATE TABLE IF NOT EXISTS runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run_type TEXT NOT NULL, started_at TEXT NOT NULL,
+        finished_at TEXT, status TEXT, total_relevant INTEGER DEFAULT 0, classified INTEGER DEFAULT 0,
+        classify_errors INTEGER DEFAULT 0, classify_last_error TEXT,
+        serper_ok INTEGER DEFAULT 0, serper_failed INTEGER DEFAULT 0, serper_error TEXT,
+        gnews_ok INTEGER DEFAULT 0, gnews_failed INTEGER DEFAULT 0, gnews_error TEXT)""")
+    # Latest result of every source, per run.
+    conn.execute("""CREATE TABLE IF NOT EXISTS source_health (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER, run_type TEXT, checked_at TEXT NOT NULL,
+        source TEXT NOT NULL, kind TEXT, ok INTEGER, items INTEGER, detail TEXT)""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_date_fetched ON judgments(date_fetched)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_categories ON judgments(categories)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_relevance ON judgments(relevance_score)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_seen_title ON seen(norm_title)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_health_source ON source_health(source, id)")
+    # One-time backfill: everything already on the dashboard counts as seen.
+    if conn.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0:
+        rows = conn.execute("SELECT id, title, source, date_fetched FROM judgments").fetchall()
+        conn.executemany("INSERT OR IGNORE INTO seen (id, norm_title, source, relevant, seen_at) VALUES (?,?,?,1,?)",
+                         [(r[0], norm_title(r[1]), r[2], r[3]) for r in rows])
+        logger.info("Backfilled %d existing items into seen table", len(rows))
+    # A run that was cut short by a redeploy is marked as such.
+    conn.execute("UPDATE runs SET status='interrupted', finished_at=? WHERE finished_at IS NULL",
+                 (datetime.utcnow().isoformat(),))
     conn.commit()
     conn.close()
     logger.info("Database initialized at %s", DB_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Run tracking and source health
+# ---------------------------------------------------------------------------
+
+def start_run(run_type):
+    RUN.clear()
+    RUN.update({"type": run_type, "serper_dead": False, "serper_consecutive_fail": 0,
+                "gnews_dead": False, "gnews_consecutive_fail": 0,
+                "serper_ok": 0, "serper_failed": 0, "serper_error": None,
+                "gnews_ok": 0, "gnews_failed": 0, "gnews_error": None,
+                "classified": 0, "classify_errors": 0, "classify_last_error": None,
+                "anthropic_dead": False})
+    conn = db()
+    cur = conn.execute("INSERT INTO runs (run_type, started_at, status) VALUES (?,?,?)",
+                       (run_type, datetime.utcnow().isoformat(), "running"))
+    RUN["id"] = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+
+def finish_run(status, total_relevant):
+    if "id" not in RUN:
+        return
+    conn = db()
+    conn.execute("""UPDATE runs SET finished_at=?, status=?, total_relevant=?, classified=?, classify_errors=?,
+        classify_last_error=?, serper_ok=?, serper_failed=?, serper_error=?, gnews_ok=?, gnews_failed=?, gnews_error=?
+        WHERE id=?""",
+        (datetime.utcnow().isoformat(), status, total_relevant, RUN["classified"], RUN["classify_errors"],
+         RUN["classify_last_error"], RUN["serper_ok"], RUN["serper_failed"], RUN["serper_error"],
+         RUN["gnews_ok"], RUN["gnews_failed"], RUN["gnews_error"], RUN["id"]))
+    conn.commit()
+    conn.close()
+
+
+def record_health(source, kind, ok, items, detail="", run_id=None, run_type=None):
+    try:
+        conn = db()
+        conn.execute("""INSERT INTO source_health (run_id, run_type, checked_at, source, kind, ok, items, detail)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (run_id if run_id is not None else RUN.get("id"), run_type or RUN.get("type"),
+             datetime.utcnow().isoformat(), source, kind, 1 if ok else 0, items, (detail or "")[:300]))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        logger.error("Health record failed for %s: %s", source, e)
 
 
 CLASSIFICATION_PROMPT = """You are a classification engine for Katalyst Advisors, an M&A and transaction structuring advisory firm in India.
 
 IMPORTANT: Be LIBERAL. If there is ANY reasonable connection to M&A, corporate restructuring, family business, corporate governance, taxation of transactions, regulatory action on companies, or deal activity, classify it as relevant. When in doubt, INCLUDE it. Missing something useful is worse than including something borderline.
 
-HOWEVER, exclude pure procedural noise: cause lists, hearing schedules, adjournment notices, Webex/conference links, generic tribunal homepages, file download indexes, and content that has no substantive legal or commercial information.
+HOWEVER, exclude pure procedural noise: cause lists, hearing schedules, adjournment notices, Webex/conference links, generic tribunal homepages, file download indexes, and content that has no substantive legal or commercial information. For stock exchange filings, exclude routine items such as quarterly results, dividends, trading windows, analyst meets and director appointments unless they involve a restructuring, acquisition, disposal, scheme, swap, open offer, buyback, delisting, promoter change or dispute.
 
 CATEGORIES:
-1. SCHEMES OF ARRANGEMENT: mergers, demergers, amalgamations, composite schemes, capital reductions, NCLT/NCLAT orders on schemes, appointed dates, valuation disputes
+1. SCHEMES OF ARRANGEMENT: mergers, demergers, amalgamations, composite schemes, withdrawal or replacement of a scheme, share swaps, capital reductions, NCLT/NCLAT orders on schemes, appointed dates, valuation disputes
 2. FAMILY ARRANGEMENT: family settlements, partitions, HUF disputes, succession, family business splits, will contests, inheritance involving business assets
 3. INCOME TAX: any tax ruling on M&A, restructuring, capital gains, slump sales, demerger tax, gift tax, deemed income, firm reconstitution, trust taxation, HUF taxation
-4. SEBI / SECURITIES: takeover regulations, open offers, inter se transfers, RPTs, insider trading in restructuring context, delisting, promoter reclassification
+4. SEBI / SECURITIES: takeover regulations, open offers, inter se transfers, RPTs, preferential issues and share swaps by listed companies, insider trading in restructuring context, delisting, promoter reclassification
 5. STAMP DUTY: stamp duty on transfers, schemes, conveyances, family arrangements
 6. FEMA / CROSS-BORDER: FEMA rulings, cross-border transfers, NRI transactions, FDI in restructuring, RBI directions
 7. TRUST LAW: private trusts, charitable trusts in business, trust taxation, settlor-beneficiary disputes
@@ -102,58 +199,129 @@ def strip_html(text):
     return re.sub(r'\s+', ' ', text).strip()
 
 def fetch_google_search(query, num=10, recent_only=True):
-    """Search Google via Serper.dev API. Returns clean structured results.
-    recent_only=True limits to last 30 days. Set False for broader historical search."""
-    results = []
+    """Google search via Serper.dev. If Serper is unavailable (no key, out of credits,
+    key rejected), the rest of the run falls back to Google News RSS search, which is
+    free but covers news sites only. Every failure is counted for the health monitor."""
     serper_key = os.environ.get("SERPER_API_KEY", "")
     if not serper_key:
-        logger.error("No SERPER_API_KEY set. Google search disabled.")
-        return results
+        RUN["serper_error"] = "SERPER_API_KEY is not set"
+        RUN["serper_dead"] = True
+    if not RUN.get("serper_dead"):
+        results = []
+        try:
+            payload = {"q": query, "num": num, "gl": "in", "hl": "en"}
+            if recent_only:
+                payload["tbs"] = "qdr:m"  # Last month
+            resp = requests.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                for item in data.get("organic", []):
+                    results.append({"title": item.get("title", ""), "url": item.get("link", ""),
+                                    "snippet": item.get("snippet", ""), "source": "Google"})
+                for item in data.get("news", []):
+                    results.append({"title": item.get("title", ""), "url": item.get("link", ""),
+                                    "snippet": item.get("snippet", ""), "source": "Google News"})
+                RUN["serper_ok"] = RUN.get("serper_ok", 0) + 1
+                RUN["serper_consecutive_fail"] = 0
+                return results
+            err = "HTTP %d: %s" % (resp.status_code, resp.text[:200])
+        except Exception as e:
+            err = "request failed: " + str(e)[:150]
+        logger.error("Serper error: %s", err)
+        RUN["serper_failed"] = RUN.get("serper_failed", 0) + 1
+        RUN["serper_error"] = err
+        RUN["serper_consecutive_fail"] = RUN.get("serper_consecutive_fail", 0) + 1
+        if RUN["serper_consecutive_fail"] >= 3:
+            RUN["serper_dead"] = True
+            logger.error("Serper failed 3 times in a row; using Google News for the rest of this run.")
+    return google_news_search(query, num, recent_only)
+
+
+def google_news_search(query, num=10, recent_only=True):
+    """Free fallback: Google News RSS search. Returns news articles only."""
+    if RUN.get("gnews_dead"):
+        return []
+    results = []
+    q = query + (" when:30d" if recent_only else "")
+    url = "https://news.google.com/rss/search?q=" + quote_plus(q) + "&hl=en-IN&gl=IN&ceid=IN:en"
     try:
-        payload = {"q": query, "num": num, "gl": "in", "hl": "en"}
-        if recent_only:
-            payload["tbs"] = "qdr:m"  # Last month
-        resp = requests.post(
-            "https://google.serper.dev/search",
-            headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
-            json=payload,
-            timeout=30,
-        )
-        if resp.status_code == 200:
-            data = resp.json()
-            for item in data.get("organic", []):
-                results.append({
-                    "title": item.get("title", ""),
-                    "url": item.get("link", ""),
-                    "snippet": item.get("snippet", ""),
-                    "source": "Google",
-                })
-            for item in data.get("news", []):
-                results.append({
-                    "title": item.get("title", ""),
-                    "url": item.get("link", ""),
-                    "snippet": item.get("snippet", ""),
-                    "source": "Google News",
-                })
-        else:
-            logger.error("Serper API error %d: %s", resp.status_code, resp.text[:200])
+        resp = requests.get(url, headers=FEED_HEADERS, timeout=20)
+        if resp.status_code != 200:
+            raise RuntimeError("HTTP %d" % resp.status_code)
+        feed = feedparser.parse(resp.content)
+        for e in feed.entries[:num]:
+            title = e.get("title", "")
+            publisher = ""
+            src = e.get("source")
+            if src:
+                publisher = src.get("title", "") if hasattr(src, "get") else ""
+            if publisher and title.endswith(" - " + publisher):
+                title = title[: -len(" - " + publisher)]
+            results.append({"title": title, "url": e.get("link", ""),
+                            "snippet": title + ". Reported by " + (publisher or "Google News") + ".",
+                            "source": "Google News", "no_fetch": True})
+        RUN["gnews_ok"] = RUN.get("gnews_ok", 0) + 1
+        RUN["gnews_consecutive_fail"] = 0
     except Exception as e:
-        logger.error("Serper error: %s", str(e)[:100])
+        err = str(e)[:150]
+        logger.error("Google News search error: %s", err)
+        RUN["gnews_failed"] = RUN.get("gnews_failed", 0) + 1
+        RUN["gnews_error"] = err
+        RUN["gnews_consecutive_fail"] = RUN.get("gnews_consecutive_fail", 0) + 1
+        if RUN["gnews_consecutive_fail"] >= 5:
+            RUN["gnews_dead"] = True
     return results
 
-def fetch_rss_feed(feed_url, source_name):
+
+def search_backend():
+    """Which search backend served the current phase, for the health record."""
+    if not RUN.get("serper_dead"):
+        return "Serper"
+    if not RUN.get("gnews_dead"):
+        return "Google News fallback"
+    return "no search backend"
+
+
+def fetch_rss_feed(feed_url, source_name, prefilter=False, max_items=150):
+    """Read an RSS/Atom feed with browser headers. Keeps every entry published in the last
+    RSS_MAX_AGE_DAYS (not just the newest 20) and records the feed's health."""
     results = []
+    status = None
     try:
-        feed = feedparser.parse(feed_url)
-        for entry in feed.entries[:20]:
+        resp = requests.get(feed_url, headers=FEED_HEADERS, timeout=30)
+        status = resp.status_code
+        feed = feedparser.parse(resp.content)
+        entries = feed.entries
+        if status != 200 or not entries:
+            record_health(source_name, "rss", False, 0,
+                          "HTTP %s, %d entries%s" % (status, len(entries),
+                          ", not a feed (page moved?)" if status == 200 else ""))
+            return results
+        cutoff = datetime.utcnow() - timedelta(days=RSS_MAX_AGE_DAYS)
+        for entry in entries[:max_items]:
+            published = entry.get("published_parsed") or entry.get("updated_parsed")
+            if published:
+                try:
+                    if datetime(*published[:6]) < cutoff:
+                        continue
+                except (TypeError, ValueError):
+                    pass
             results.append({
                 "title": entry.get("title", ""),
                 "url": entry.get("link", ""),
                 "snippet": strip_html(entry.get("summary", entry.get("description", "")))[:1000],
                 "source": source_name,
+                "prefilter": prefilter,
             })
+        record_health(source_name, "rss", True, len(entries), "%d entries, %d recent" % (len(entries), len(results)))
     except Exception as e:
         logger.error("RSS error for %s: %s", source_name, str(e)[:100])
+        record_health(source_name, "rss", False, 0, "HTTP %s, error: %s" % (status, str(e)[:120]))
     return results
 
 def scrape_links(url, source_name, min_title_len=15, href_filter=None):
@@ -248,6 +416,8 @@ def google_multi(queries, source_name, results_per=3, delay=2):
             results.append(r)
         time.sleep(delay)
     logger.info("%s: %d results", source_name, len(results))
+    record_health(source_name, "search", len(results) > 0, len(results),
+                  "%d results from %d searches via %s" % (len(results), len(queries), search_backend()))
     return results
 
 
@@ -255,51 +425,164 @@ def google_multi(queries, source_name, results_per=3, delay=2):
 # RSS Feeds
 # ---------------------------------------------------------------------------
 
+# (url, name, prefilter). prefilter=True for general business news feeds: an item
+# is sent to Claude only if its headline or summary contains a deal, legal or
+# governance keyword. Legal, tax and deal feeds are classified in full.
 RSS_FEEDS = [
-    # Legal publications
-    ("https://www.livelaw.in/feed", "LiveLaw"),
-    ("https://www.barandbench.com/feed", "Bar and Bench"),
-    ("https://www.scconline.com/blog/post/feed/", "SCC Online Blog"),
-    ("https://www.mondaq.com/india/feeds/rss/latest", "Mondaq India"),
-    ("https://indiacorplaw.in/feed", "IndiaCorpLaw"),
-    ("https://www.livelaw.in/tax-cases/feed", "LiveLaw Tax"),
-    ("https://www.livelaw.in/corporate-law/feed", "LiveLaw Corporate"),
-    ("https://www.livelaw.in/supreme-court/feed", "LiveLaw SC"),
-    ("https://www.livelaw.in/high-court/feed", "LiveLaw HC"),
-    ("https://www.livelaw.in/nclt-nclat/feed", "LiveLaw NCLT"),
+    # Legal publications (LiveLaw moved its feeds to google_feeds.xml)
+    ("https://www.livelaw.in/google_feeds.xml", "LiveLaw", False),
+    ("https://www.livelaw.in/category/top-stories/google_feeds.xml", "LiveLaw Top Stories", False),
+    ("https://www.livelaw.in/category/tax-cases/google_feeds.xml", "LiveLaw Tax", False),
+    ("https://www.livelaw.in/category/corporate-law/google_feeds.xml", "LiveLaw Corporate", False),
+    ("https://www.barandbench.com/feed", "Bar and Bench", False),
+    ("https://www.scconline.com/blog/post/feed/", "SCC Online Blog", False),
+    ("https://www.mondaq.com/india/feeds/rss/latest", "Mondaq India", False),
+    ("https://indiacorplaw.in/feed", "IndiaCorpLaw", False),
     # Tax and compliance
-    ("https://www.taxmann.com/post/blog/feed/", "Taxmann"),
-    ("https://taxguru.in/feed", "TaxGuru"),
-    ("https://taxguru.in/income-tax/feed", "TaxGuru Income Tax"),
-    ("https://taxguru.in/company-law/feed", "TaxGuru Company Law"),
-    ("https://taxguru.in/sebi/feed", "TaxGuru SEBI"),
-    ("https://taxguru.in/fema/feed", "TaxGuru FEMA"),
-    ("https://taxguru.in/corporate-law/feed", "TaxGuru Corporate"),
-    ("https://www.thetaxtalk.com/feed", "The Tax Talk"),
-    ("https://tax.cyrilamarchandblogs.com/feed/", "CAM Tax Blog"),
-    ("https://incometaxindia.gov.in/_layouts/15/Dit/Pages/Rss.aspx?List=Latest+Tax+Updates", "CBDT Updates"),
+    ("https://www.taxmann.com/post/blog/feed/", "Taxmann", False),
+    ("https://taxguru.in/feed", "TaxGuru", False),
+    ("https://taxguru.in/income-tax/feed", "TaxGuru Income Tax", False),
+    ("https://taxguru.in/company-law/feed", "TaxGuru Company Law", False),
+    ("https://taxguru.in/sebi/feed", "TaxGuru SEBI", False),
+    ("https://taxguru.in/fema/feed", "TaxGuru FEMA", False),
+    ("https://taxguru.in/corporate-law/feed", "TaxGuru Corporate", False),
+    ("https://www.thetaxtalk.com/feed", "The Tax Talk", False),
+    ("https://tax.cyrilamarchandblogs.com/feed/", "CAM Tax Blog", False),
+    ("https://incometaxindia.gov.in/_layouts/15/Dit/Pages/Rss.aspx?List=Latest+Tax+Updates", "CBDT Updates", False),
     # Law firm blogs
-    ("https://corporate.cyrilamarchandblogs.com/feed/", "CAM Blog"),
-    ("https://www.nishithdesai.com/feed", "Nishith Desai"),
-    ("https://erfrequently.com/feed/", "ER Frequently (S&R)"),
-    # Business newspapers
-    ("https://www.livemint.com/rss/companies", "Livemint Companies"),
-    ("https://www.livemint.com/rss/money", "Livemint Money"),
-    ("https://www.livemint.com/rss/legal", "Livemint Legal"),
-    ("https://economictimes.indiatimes.com/rssfeedstopstories.cms", "Economic Times"),
-    ("https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", "ET Markets"),
-    ("https://www.business-standard.com/rss/companies-122.rss", "BS Companies"),
-    ("https://www.business-standard.com/rss/markets-102.rss", "BS Markets"),
-    ("https://www.moneycontrol.com/rss/business.xml", "Moneycontrol"),
-    ("https://www.financialexpress.com/feed/", "Financial Express"),
-    ("https://www.thehindubusinessline.com/companies/feeder/default.rss", "Hindu BusinessLine"),
-    ("https://www.fortuneindia.com/rss/enterprise", "Fortune India"),
+    ("https://corporate.cyrilamarchandblogs.com/feed/", "CAM Blog", False),
+    ("https://www.nishithdesai.com/feed", "Nishith Desai", False),
+    ("https://erfrequently.com/feed/", "ER Frequently (S&R)", False),
+    # Business newspapers (Business Standard renumbered its feeds)
+    ("https://www.livemint.com/rss/companies", "Livemint Companies", True),
+    ("https://www.livemint.com/rss/money", "Livemint Money", True),
+    ("https://www.livemint.com/rss/legal", "Livemint Legal", False),
+    ("https://economictimes.indiatimes.com/rssfeedstopstories.cms", "Economic Times", True),
+    ("https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", "ET Markets", True),
+    ("https://www.business-standard.com/rss/companies-101.rss", "BS Companies", True),
+    ("https://www.business-standard.com/rss/markets-106.rss", "BS Markets", True),
+    ("https://www.moneycontrol.com/rss/business.xml", "Moneycontrol", True),
+    ("https://www.financialexpress.com/feed/", "Financial Express", True),
+    ("https://www.thehindubusinessline.com/companies/feeder/default.rss", "Hindu BusinessLine", True),
+    ("https://www.fortuneindia.com/rss/enterprise", "Fortune India", True),
     # Professional bodies
-    ("https://www.icai.org/rss/rss_feed.html", "ICAI"),
+    ("https://www.icai.org/rss/rss_feed.html", "ICAI", False),
     # Deal trackers and M&A news
-    ("https://www.vccircle.com/feed", "VCCircle"),
-    ("https://entrackr.com/feed", "Entrackr"),
+    ("https://www.vccircle.com/feed", "VCCircle", False),
+    ("https://entrackr.com/feed", "Entrackr", False),
 ]
+
+NEWS_KEYWORDS = [
+    "merger", "merge", "demerg", "amalgamat", "acqui", "takeover", "take over", "open offer",
+    "stake", "swap", "scheme", "restructur", "reorganis", "reorganiz", "hive", "carve", "spin off",
+    "spin-off", "spinoff", "slump", "divest", "buyback", "buy-back", "buy back", "delist", "promoter",
+    "family", "succession", "feud", "dispute", "board", "director", "governance", "shareholder",
+    "sebi", "nclt", "nclat", "court", "tribunal", "itat", "tax", "stamp duty", "fema", "rbi",
+    "trust", "insolven", "ibc", "resolution plan", "valuation", "deal", "buyout", "private equity",
+    "consolidat", "joint venture", "settlement", "arbitration", "probe", "penalty", "order",
+    "preferential", "fund raise", "fundrais", "investor", "listing", "inheritance", "partition",
+]
+
+
+def passes_prefilter(result):
+    text = (result.get("title", "") + " " + result.get("snippet", "")).lower()
+    return any(k in text for k in NEWS_KEYWORDS)
+
+
+def fetch_all_rss():
+    rss = []
+    for feed_url, name, prefilter in RSS_FEEDS:
+        logger.info("  %s...", name)
+        rss.extend(fetch_rss_feed(feed_url, name, prefilter=prefilter))
+        time.sleep(0.5)
+    return rss
+
+
+# ---------------------------------------------------------------------------
+# NSE exchange announcements (NSE's own published RSS feeds)
+# ---------------------------------------------------------------------------
+# The announcements feed carries every filing made since midnight IST, so the
+# feeds run every 2 hours and once at 23:50 IST, before the feed resets.
+
+NSE_FEEDS = [
+    ("https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml", "NSE Announcements"),
+    ("https://nsearchives.nseindia.com/content/RSS/Board_Meetings.xml", "NSE Board Meetings"),
+    ("https://nsearchives.nseindia.com/content/RSS/Offer_Documents.xml", "NSE Offer Documents"),
+    ("https://nsearchives.nseindia.com/content/RSS/Corporate_action.xml", "NSE Corporate Actions"),
+]
+
+# Filing subjects that always go to the classifier.
+EXCHANGE_SUBJECTS = [
+    "scheme", "arrangement", "amalgamation", "merger", "demerger", "acquisition", "sale or disposal",
+    "disposal", "restructuring", "open offer", "takeover", "buy back", "buyback", "delisting",
+    "reclassification", "reduction of capital", "capital reduction", "preferential", "fund raising",
+    "alteration of capital", "outcome of board meeting", "press release", "shareholders meeting",
+    "postal ballot", "litigation", "orders passed", "dispute", "settlement", "agreement",
+]
+
+# For any other subject (General Updates, Updates, etc.) the filing text must contain one of these.
+EXCHANGE_KEYWORDS = [
+    "swap", "scheme", "amalgamat", "merger", "demerg", "acqui", "stake", "restructur", "divest",
+    "slump", "business transfer", "open offer", "takeover", "delist", "buyback", "buy-back",
+    "promoter", "family", "settlement", "nclt", "tribunal", "sebi", "inter se", "inter-se",
+    "withdraw", "reclassif", "preferential", "hive", "spin", "joint venture", "consolidat",
+]
+
+
+def exchange_item_relevant(description):
+    d = (description or "").lower()
+    subject = d.split("|subject:")[-1] if "|subject:" in d else d
+    if any(k in subject for k in EXCHANGE_SUBJECTS):
+        return True
+    return any(k in d for k in EXCHANGE_KEYWORDS)
+
+
+def fetch_nse_feed(feed_url, source_name):
+    results = []
+    status = None
+    try:
+        resp = requests.get(feed_url, headers=FEED_HEADERS, timeout=45)
+        status = resp.status_code
+        feed = feedparser.parse(resp.content)
+        entries = feed.entries
+        if status != 200 or not entries:
+            record_health(source_name, "exchange", False, 0, "HTTP %s, %d entries" % (status, len(entries)))
+            return results
+        picked = []
+        for e in entries:
+            desc = strip_html(e.get("description", e.get("summary", "")))
+            if exchange_item_relevant(desc):
+                picked.append((e.get("title", "").strip(), e.get("link", ""), desc))
+        # Many filings come as a PDF plus an XBRL copy; keep the XBRL copy only
+        # where the same company has no PDF filing in the batch.
+        companies_with_pdf = {c for c, link, d in picked if not link.lower().endswith(".xml")}
+        for company, link, desc in picked:
+            if link.lower().endswith(".xml") and company in companies_with_pdf:
+                continue
+            subject = desc.split("|SUBJECT:")[-1].strip() if "|SUBJECT:" in desc else desc[:120]
+            results.append({
+                "title": (company + ": " + subject)[:200],
+                "url": link,
+                "snippet": (company + ". " + desc)[:1000] if len(desc) >= 60 else "",
+                "source": source_name,
+                "no_title_dedup": True,
+                "always_fetch": True,  # the filing itself says what the board decided
+            })
+        record_health(source_name, "exchange", True, len(entries),
+                      "%d filings in feed, %d matched deal/scheme filters" % (len(entries), len(results)))
+    except Exception as e:
+        logger.error("NSE feed error for %s: %s", source_name, str(e)[:100])
+        record_health(source_name, "exchange", False, 0, "HTTP %s, error: %s" % (status, str(e)[:120]))
+    return results
+
+
+def fetch_nse():
+    results = []
+    for url, name in NSE_FEEDS:
+        results.extend(fetch_nse_feed(url, name))
+        time.sleep(1)
+    logger.info("NSE: %d filings to classify", len(results))
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -319,6 +602,8 @@ def fetch_indian_kanoon(query):
                     results.append({"title": doc.get("title", ""),
                                     "url": "https://indiankanoon.org/doc/" + str(doc.get("tid", "")) + "/",
                                     "snippet": doc.get("headline", ""), "source": "Indian Kanoon"})
+            else:
+                RUN["ik_error"] = "HTTP %d: %s" % (resp.status_code, resp.text[:120])
         else:
             for r in fetch_google_search("site:indiankanoon.org " + query, 5):
                 if "indiankanoon.org" in r["url"]:
@@ -415,15 +700,22 @@ def fetch_high_courts():
     ], "High Court", results_per=3, delay=2)
 
 
-def fetch_sebi():
-    """SEBI website works with direct scraping."""
+def fetch_sebi_pages():
+    """SEBI's orders and circulars listing pages, scraped directly (no search credits)."""
     results = []
     for sebi_url, name in [
         ("https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=1&ssid=2&smid=0", "SEBI Orders"),
         ("https://www.sebi.gov.in/sebiweb/home/HomeAction.do?doListing=yes&sid=2&ssid=9&smid=0", "SEBI Circulars"),
     ]:
-        results.extend(scrape_links(sebi_url, name, min_title_len=15))
+        links = scrape_links(sebi_url, name, min_title_len=15)
+        record_health(name, "page", len(links) > 0, len(links), "%d links on the listing page" % len(links))
+        results.extend(links)
         time.sleep(1)
+    return results
+
+
+def fetch_sebi():
+    results = fetch_sebi_pages()
     # Supplement with Google
     results.extend(google_multi([
         "SEBI order corporate governance",
@@ -537,22 +829,20 @@ def fetch_newspaper_governance():
     ], "Business News", results_per=3, delay=2)
 
 
+LAW_FIRM_SITES = ["azbpartners.com", "khaitanco.com", "trilegal.com", "nishithdesai.com",
+                  "cyrilamarchandblogs.com", "luthra.com", "jsalaw.com", "saarthepartners.com",
+                  "argus-p.com", "desaianddiwanji.com", "samvadpartners.com", "majmudarandpartners.com"]
+LAW_FIRM_TOPICS = ["scheme arrangement", "family settlement", "SEBI takeover", "M&A India",
+                   "corporate restructuring", "tax restructuring", "demerger", "merger",
+                   "open offer", "family governance"]
+
+
 def fetch_law_firm_blogs():
-    results = []
-    for firm in ["site:azbpartners.com", "site:khaitanco.com", "site:trilegal.com",
-                  "site:nishithdesai.com", "site:cyrilamarchandblogs.com",
-                  "site:luthra.com", "site:jsalaw.com", "site:saarthepartners.com",
-                  "site:argus-p.com", "site:desaianddiwanji.com",
-                  "site:samvadpartners.com", "site:majmudarandpartners.com"]:
-        for topic in ["scheme arrangement", "family settlement", "SEBI takeover",
-                       "M&A India", "corporate restructuring", "tax restructuring",
-                       "demerger", "merger", "open offer", "family governance"]:
-            for r in fetch_google_search(firm + " " + topic, 2):
-                r["source"] = "Law Firm Blog"
-                results.append(r)
-            time.sleep(1.5)
-    logger.info("Law firms: %d", len(results))
-    return results
+    """One search per topic across all twelve firm sites (OR-ed), ten results each.
+    This replaces 120 searches per sweep (one per firm per topic) with 10."""
+    sites = " OR ".join("site:" + d for d in LAW_FIRM_SITES)
+    return google_multi(["(" + sites + ") " + t for t in LAW_FIRM_TOPICS],
+                        "Law Firm Blog", results_per=10, delay=1.5)
 
 
 def fetch_taxsutra_lsi():
@@ -737,37 +1027,65 @@ SEARCH_QUERIES_GOVERNANCE = [
 def classify_judgment(text, title=""):
     if not ANTHROPIC_API_KEY:
         logger.error("No ANTHROPIC_API_KEY set.")
+        RUN["classify_errors"] = RUN.get("classify_errors", 0) + 1
+        RUN["classify_last_error"] = "ANTHROPIC_API_KEY is not set"
+        RUN["anthropic_dead"] = True
         return None
     combined = ("TITLE: " + title + "\n\nTEXT:\n" + text) if title else text
+    err = None
     try:
         resp = requests.post("https://api.anthropic.com/v1/messages",
             headers={"Content-Type": "application/json", "x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01"},
             json={"model": CLAUDE_MODEL, "max_tokens": 512, "messages": [{"role": "user", "content": CLASSIFICATION_PROMPT + combined}]},
             timeout=60)
         if resp.status_code == 200:
-            content = resp.json().get("content", [{}])[0].get("text", "").strip().strip("`").strip()
+            RUN["anthropic_consecutive_fail"] = 0
+            content = resp.json().get("content", [{}])[0].get("text", "").strip().strip(chr(96)).strip()
             if content.startswith("json"):
                 content = content[4:].strip()
-            return json.loads(content)
-        else:
-            logger.error("Claude API error %d: %s", resp.status_code, resp.text[:200])
+            m = re.search(r"\{.*\}", content, re.DOTALL)
+            return json.loads(m.group(0) if m else content)
+        err = "Claude API HTTP %d: %s" % (resp.status_code, resp.text[:200])
+        logger.error(err)
     except json.JSONDecodeError as e:
         logger.error("JSON parse error: %s", e)
+        return {"relevant": False, "relevance_score": "none", "reason": "unparseable classifier output"}
     except Exception as e:
-        logger.error("Classification error: %s", e)
+        err = "Classification error: " + str(e)[:150]
+        logger.error(err)
+    RUN["classify_errors"] = RUN.get("classify_errors", 0) + 1
+    RUN["classify_last_error"] = err
+    RUN["anthropic_consecutive_fail"] = RUN.get("anthropic_consecutive_fail", 0) + 1
+    if RUN["anthropic_consecutive_fail"] >= 5:
+        RUN["anthropic_dead"] = True
+        logger.error("Claude API failed 5 times in a row; skipping classification for the rest of this run.")
     return None
 
 def generate_id(title, url):
     return hashlib.sha256((title + "|" + url).encode()).hexdigest()[:16]
 
-def is_already_processed(jid):
-    conn = sqlite3.connect(DB_PATH)
-    exists = conn.execute("SELECT 1 FROM judgments WHERE id = ?", (jid,)).fetchone() is not None
+def is_already_processed(jid, ntitle=None):
+    """True if this exact item, or (for news) the same headline from another source,
+    has already been classified, relevant or not."""
+    conn = db()
+    exists = conn.execute("SELECT 1 FROM seen WHERE id = ?", (jid,)).fetchone() is not None
+    if not exists and ntitle and len(ntitle) >= 25:
+        exists = conn.execute("SELECT 1 FROM seen WHERE norm_title = ?", (ntitle,)).fetchone() is not None
+    if not exists:
+        exists = conn.execute("SELECT 1 FROM judgments WHERE id = ?", (jid,)).fetchone() is not None
     conn.close()
     return exists
 
+
+def mark_seen(jid, ntitle, source, relevant):
+    conn = db()
+    conn.execute("INSERT OR REPLACE INTO seen (id, norm_title, source, relevant, seen_at) VALUES (?,?,?,?,?)",
+                 (jid, ntitle, source, relevant, datetime.utcnow().isoformat()))
+    conn.commit()
+    conn.close()
+
 def save_judgment(jid, raw, cls):
-    conn = sqlite3.connect(DB_PATH)
+    conn = db()
     conn.execute("""INSERT OR REPLACE INTO judgments
         (id,title,court,date_decided,date_fetched,source,source_url,full_text_snippet,
          categories,sections,relevance_score,practitioner_note,raw_classification)
@@ -782,14 +1100,16 @@ def save_judgment(jid, raw, cls):
     conn.close()
 
 def log_sweep(source, fetched, relevant, errors=""):
-    conn = sqlite3.connect(DB_PATH)
+    conn = db()
     conn.execute("INSERT INTO sweep_log (sweep_time,source,results_fetched,results_relevant,errors) VALUES (?,?,?,?,?)",
         (datetime.utcnow().isoformat(), source, fetched, relevant, errors))
     conn.commit()
     conn.close()
 
+# Title prefixes that mark navigation or procedural pages. (Bare tribunal names are
+# handled by exact match in is_garbage; as prefixes they used to drop every headline
+# beginning "SEBI ...", "NCLT ..." or "Sat...".)
 GARBAGE_TITLES = [
-    "nclt", "nclat", "itat", "sat", "sebi", "cci", "mca",
     "petitioner/respondent search", "cause list", "causelist",
     "cisco webex", "video conference", "hybrid mode",
     "objections list", "read all latest updates",
@@ -840,32 +1160,61 @@ def is_garbage(title, url):
 
 def process_results(results, label):
     count = 0
-    seen = set()
-    unique = [r for r in results if r["url"] not in seen and not seen.add(r["url"])]
+    seen_urls, seen_titles = set(), set()
+    unique = []
+    for r in results:
+        if not r.get("url") or r["url"] in seen_urls:
+            continue
+        nt = "" if r.get("no_title_dedup") else norm_title(r.get("title", ""))
+        if nt and len(nt) >= 25 and nt in seen_titles:
+            continue
+        seen_urls.add(r["url"])
+        if nt:
+            seen_titles.add(nt)
+        unique.append(r)
     # Pre-filter garbage before classification
     clean = [r for r in unique if not is_garbage(r.get("title", ""), r.get("url", ""))]
     skipped = len(unique) - len(clean)
     if skipped > 0:
-        logger.info("%s: %d unique, %d skipped as garbage, %d to classify", label, len(unique), skipped, len(clean))
+        logger.info("%s: %d unique, %d skipped as garbage, %d to check", label, len(unique), skipped, len(clean))
     else:
-        logger.info("%s: %d unique to process", label, len(clean))
+        logger.info("%s: %d unique to check", label, len(clean))
+    new_items = 0
     for result in clean:
+        if RUN.get("anthropic_dead"):
+            break  # left unseen, so the next run picks them up
         jid = generate_id(result["title"], result["url"])
-        if is_already_processed(jid):
+        ntitle = "" if result.get("no_title_dedup") else norm_title(result["title"])
+        if is_already_processed(jid, ntitle):
+            continue
+        new_items += 1
+        if result.get("prefilter") and not passes_prefilter(result):
+            mark_seen(jid, ntitle, result.get("source", ""), -1)
             continue
         text = result.get("snippet", "")
-        if not text or len(text) < 80:
-            text = fetch_full_text(result["url"])
+        if (not text or len(text) < 80 or result.get("always_fetch")) and not result.get("no_fetch"):
+            fetched = fetch_full_text(result["url"])
             time.sleep(0.5)
+            if fetched:
+                text = (text + "\n" + fetched) if text else fetched
         if not text or len(text) < 30:
+            text = result["title"] if len(result["title"]) >= 30 else ""
+        if not text:
+            mark_seen(jid, ntitle, result.get("source", ""), 0)
             continue
         cls = classify_judgment(text, result["title"])
-        if cls and cls.get("relevant"):
+        if cls is None:
+            continue  # API error: retried next run
+        RUN["classified"] = RUN.get("classified", 0) + 1
+        if cls.get("relevant"):
             save_judgment(jid, result, cls)
+            mark_seen(jid, ntitle, result.get("source", ""), 1)
             count += 1
-            logger.info("  RELEVANT: %s [%s]", result["title"][:80], cls.get("relevance_score",""))
+            logger.info("  RELEVANT: %s [%s]", result["title"][:80], cls.get("relevance_score", ""))
+        else:
+            mark_seen(jid, ntitle, result.get("source", ""), 0)
         time.sleep(0.3)
-    log_sweep(label, len(clean), count)
+    log_sweep(label, len(clean), count, "" if new_items else "no new items")
     return count
 
 
@@ -873,36 +1222,67 @@ def process_results(results, label):
 # Sweep
 # ---------------------------------------------------------------------------
 
-def run_sweep():
+def _guarded(run_type, fn):
     global sweep_running
     acquired = sweep_lock.acquire(blocking=False)
     if not acquired:
-        logger.info("Sweep already running, skipping.")
+        logger.info("A run is already in progress, skipping %s.", run_type)
         return
     sweep_running = True
+    start_run(run_type)
+    total, status = 0, "complete"
     try:
-        _do_sweep()
+        total = fn()
+    except Exception as e:
+        logger.exception("%s failed", run_type)
+        status = "failed: " + str(e)[:150]
     finally:
+        finish_run(status, total)
         sweep_running = False
         sweep_lock.release()
 
+
+def run_sweep():
+    _guarded("full", _do_sweep)
+
+
+def run_feeds():
+    _guarded("feeds", _do_feeds)
+
+
+def _feeds_phases():
+    """The cheap, frequent part: RSS feeds, NSE filings and SEBI's own pages. No search credits."""
+    total = 0
+    logger.info("--- RSS Feeds (%d feeds) ---", len(RSS_FEEDS))
+    total += process_results(fetch_all_rss(), "RSS Feeds")
+    logger.info("--- NSE exchange filings ---")
+    total += process_results(fetch_nse(), "NSE Filings")
+    return total
+
+
+def _do_feeds():
+    logger.info("=== FEEDS RUN at %s ===", datetime.utcnow().isoformat())
+    total = _feeds_phases()
+    total += process_results(fetch_sebi_pages(), "SEBI Pages")
+    logger.info("=== FEEDS RUN COMPLETE. Total relevant: %d ===", total)
+    return total
+
+
 def _do_sweep():
-    logger.info("=== v5-FINAL SWEEP at %s ===", datetime.utcnow().isoformat())
+    logger.info("=== v6 FULL SWEEP at %s ===", datetime.utcnow().isoformat())
     total = 0
 
-    logger.info("--- Phase 1: RSS Feeds (%d feeds) ---", len(RSS_FEEDS))
-    rss = []
-    for feed_url, name in RSS_FEEDS:
-        logger.info("  %s...", name)
-        rss.extend(fetch_rss_feed(feed_url, name))
-        time.sleep(0.5)
-    total += process_results(rss, "RSS Feeds")
+    logger.info("--- Phase 1: RSS Feeds and NSE filings ---")
+    total += _feeds_phases()
 
     logger.info("--- Phase 2: Indian Kanoon (technical queries) ---")
     ik = []
+    RUN.pop("ik_error", None)
     for q in SEARCH_QUERIES_TECHNICAL:
         ik.extend(fetch_indian_kanoon(q))
         time.sleep(1.5)
+    record_health("Indian Kanoon", "search", len(ik) > 0, len(ik),
+                  RUN.get("ik_error") or "%d results from %d queries" % (len(ik), len(SEARCH_QUERIES_TECHNICAL)))
     total += process_results(ik, "Indian Kanoon")
 
     logger.info("--- Phase 3: Courts via Google ---")
@@ -919,22 +1299,16 @@ def _do_sweep():
     total += process_results(fetch_mca_ibbi(), "MCA/IBBI")
     total += process_results(fetch_exchange(), "Exchanges")
 
-    logger.info("--- Phase 5: Plain English Google (40 queries) ---")
-    pe = []
-    for q in SEARCH_QUERIES_PLAIN_ENGLISH:
-        pe.extend(fetch_google_search(q, 3))
-        time.sleep(2)
-    total += process_results(pe, "Plain English")
+    logger.info("--- Phase 5: Plain English Google (%d queries) ---", len(SEARCH_QUERIES_PLAIN_ENGLISH))
+    total += process_results(google_multi(SEARCH_QUERIES_PLAIN_ENGLISH, "Plain English", results_per=3, delay=2),
+                             "Plain English")
 
     logger.info("--- Phase 6: Ind AS / Accounting ---")
     total += process_results(fetch_indas(), "Ind AS")
 
     logger.info("--- Phase 7: Governance ---")
-    gov = []
-    for q in SEARCH_QUERIES_GOVERNANCE:
-        gov.extend(fetch_google_search(q, 3))
-        time.sleep(2)
-    total += process_results(gov, "Governance")
+    total += process_results(google_multi(SEARCH_QUERIES_GOVERNANCE, "Governance", results_per=3, delay=2),
+                             "Governance")
     total += process_results(fetch_newspaper_governance(), "Newspaper Governance")
     total += process_results(fetch_proxy_advisory(), "Proxy Advisory")
 
@@ -944,7 +1318,17 @@ def _do_sweep():
     logger.info("--- Phase 9: TaxSutra / LSI / Specialist Sources ---")
     total += process_results(fetch_taxsutra_lsi(), "TaxSutra/LSI/Specialist")
 
+    record_health("Google search (Serper)", "search-backend", RUN.get("serper_ok", 0) > 0, RUN.get("serper_ok", 0),
+                  "%d searches succeeded, %d failed%s" % (RUN.get("serper_ok", 0), RUN.get("serper_failed", 0),
+                  (". Last error: " + RUN["serper_error"]) if RUN.get("serper_error") else ""))
+    if RUN.get("serper_dead"):
+        record_health("Google News (fallback search)", "search-backend", RUN.get("gnews_ok", 0) > 0,
+                      RUN.get("gnews_ok", 0), "%d searches succeeded, %d failed%s" % (
+                      RUN.get("gnews_ok", 0), RUN.get("gnews_failed", 0),
+                      (". Last error: " + RUN["gnews_error"]) if RUN.get("gnews_error") else ""))
+
     logger.info("=== SWEEP COMPLETE. Total relevant: %d ===", total)
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -1013,7 +1397,7 @@ def get_judgments():
 
 @app.route("/api/stats")
 def get_stats():
-    conn = sqlite3.connect(DB_PATH)
+    conn = db()
     conn.row_factory = sqlite3.Row
     total = conn.execute("SELECT COUNT(*) as cnt FROM judgments").fetchone()["cnt"]
     high = conn.execute("SELECT COUNT(*) as cnt FROM judgments WHERE relevance_score = 'high'").fetchone()["cnt"]
@@ -1022,8 +1406,183 @@ def get_stats():
     for row in conn.execute("SELECT categories FROM judgments").fetchall():
         for c in (json.loads(row["categories"]) if row["categories"] else []):
             cats[str(c)] = cats.get(str(c), 0) + 1
+    lf = conn.execute("SELECT started_at FROM runs WHERE run_type='full' ORDER BY id DESC LIMIT 1").fetchone()
     conn.close()
-    return jsonify({"total_judgments": total, "high_relevance": high, "last_sweep": ls["sweep_time"] if ls else None, "category_distribution": cats})
+    return jsonify({"total_judgments": total, "high_relevance": high, "last_sweep": ls["sweep_time"] if ls else None,
+                    "last_full_sweep": lf["started_at"] if lf else None, "running": sweep_lock.locked(),
+                    "category_distribution": cats})
+
+
+# ---------------------------------------------------------------------------
+# Source health
+# ---------------------------------------------------------------------------
+
+BACKEND_SOURCES = ("Google search (Serper)", "Google News (fallback search)")
+
+
+def _age_hours(iso):
+    try:
+        return (datetime.utcnow() - datetime.fromisoformat(iso)).total_seconds() / 3600.0
+    except (TypeError, ValueError):
+        return None
+
+
+def build_health():
+    conn = db()
+    conn.row_factory = sqlite3.Row
+    runs = {}
+    for rt in ("full", "feeds"):
+        r = conn.execute("SELECT * FROM runs WHERE run_type=? ORDER BY id DESC LIMIT 1", (rt,)).fetchone()
+        runs[rt] = dict(r) if r else None
+    rows = conn.execute("""SELECT h.* FROM source_health h
+        JOIN (SELECT source, MAX(id) AS mid FROM source_health GROUP BY source) m ON h.id = m.mid
+        ORDER BY h.kind, h.source""").fetchall()
+    conn.close()
+    sources = [dict(r) for r in rows if (_age_hours(r["checked_at"]) or 0) <= 72]
+    warnings = []
+
+    def warn(level, msg):
+        warnings.append({"level": level, "message": msg})
+
+    by_name = {s["source"]: s for s in sources}
+    serper = by_name.get("Google search (Serper)")
+    gnews = by_name.get("Google News (fallback search)")
+    if serper and not serper["ok"]:
+        if gnews and not gnews["ok"]:
+            warn("error", "Search is down: Serper failed (" + (serper["detail"] or "no detail") +
+                 ") and the Google News fallback also returned nothing. Only RSS feeds, NSE filings and SEBI pages are being read.")
+        elif "credit" in (serper["detail"] or "").lower():
+            warn("error", "Google search (Serper) has run out of credits. Searches are running on the free Google News "
+                 "fallback, which finds news coverage but not court, tribunal, regulator or law-firm pages. "
+                 "Top up the Serper account to restore them.")
+        else:
+            warn("error", "Google search (Serper) is not working: " + (serper["detail"] or "no detail") +
+                 ". Searches are running on the free Google News fallback, which finds news coverage but not court, "
+                 "tribunal, regulator or law-firm pages. Top up Serper credits or check SERPER_API_KEY on Railway.")
+
+    feeds_down = [s["source"] for s in sources if s["kind"] in ("rss", "exchange", "page") and not s["ok"]]
+    feeds_total = len([s for s in sources if s["kind"] in ("rss", "exchange", "page")])
+    if feeds_down:
+        warn("error" if any(n.startswith("NSE") for n in feeds_down) else "warning",
+             "%d of %d feeds returned nothing at the last check: %s." % (len(feeds_down), feeds_total, ", ".join(feeds_down)))
+
+    search_empty = [s["source"] for s in sources if s["kind"] == "search" and not s["ok"]]
+    if search_empty and not (serper and not serper["ok"]):
+        warn("warning", "These searches returned nothing in the last sweep: " + ", ".join(search_empty) + ".")
+
+    for rt, label in (("full", "full sweep"), ("feeds", "feeds run")):
+        r = runs.get(rt)
+        if not r:
+            continue
+        if r.get("finished_at") and r.get("classify_errors") and not r.get("classified"):
+            warn("error", "Claude classification failed in the last %s, so nothing new was added: %s" %
+                 (label, r.get("classify_last_error") or "no detail"))
+        elif r.get("classify_errors"):
+            warn("warning", "%d classification calls failed in the last %s (they are retried next run): %s" %
+                 (r["classify_errors"], label, r.get("classify_last_error") or "no detail"))
+        if r.get("status") and r["status"].startswith("failed"):
+            warn("error", "The last %s stopped with an error: %s" % (label, r["status"]))
+
+    full = runs.get("full")
+    age = _age_hours(full["started_at"]) if full else None
+    if age is None:
+        warn("warning", "No full sweep has been recorded since the health monitor was installed.")
+    elif age > SWEEP_INTERVAL_HOURS * 2 + 1:
+        warn("error", "No full sweep has started for %d hours (expected every %d)." % (age, SWEEP_INTERVAL_HOURS))
+    feeds = runs.get("feeds")
+    fage = _age_hours(feeds["started_at"]) if feeds else None
+    if fage is not None and fage > 6:
+        warn("warning", "The 2-hourly feeds run last started %d hours ago." % fage)
+
+    status = "error" if any(w["level"] == "error" for w in warnings) else ("warning" if warnings else "ok")
+    return {"status": status, "warnings": warnings, "runs": runs, "sources": sources,
+            "running": sweep_lock.locked(), "checked_at": datetime.utcnow().isoformat()}
+
+
+@app.route("/api/health")
+def get_health():
+    return jsonify(build_health())
+
+
+LAST_SOURCE_CHECK = {"at": None}
+
+
+def _probe_feed(url, name, kind):
+    try:
+        resp = requests.get(url, headers=FEED_HEADERS, timeout=30)
+        n = len(feedparser.parse(resp.content).entries)
+        ok = resp.status_code == 200 and n > 0
+        detail = "HTTP %d, %d entries%s" % (resp.status_code, n,
+                 ", not a feed (page moved?)" if resp.status_code == 200 and n == 0 else "")
+    except Exception as e:
+        ok, n, detail = False, 0, "error: " + str(e)[:150]
+    record_health(name, kind, ok, n, "source check: " + detail, run_id=0, run_type="check")
+    return {"source": name, "kind": kind, "ok": ok, "items": n, "detail": detail}
+
+
+def run_source_check():
+    """Probe every feed and both search backends from the server's own network.
+    No classification, no Claude cost; one Serper credit."""
+    out = []
+    for url, name, _ in RSS_FEEDS:
+        out.append(_probe_feed(url, name, "rss"))
+    for url, name in NSE_FEEDS:
+        out.append(_probe_feed(url, name, "exchange"))
+    key = os.environ.get("SERPER_API_KEY", "")
+    if not key:
+        ok, n, detail = False, 0, "SERPER_API_KEY is not set"
+    else:
+        try:
+            r = requests.post("https://google.serper.dev/search",
+                              headers={"X-API-KEY": key, "Content-Type": "application/json"},
+                              json={"q": "NCLT order scheme arrangement", "num": 3, "gl": "in", "hl": "en"}, timeout=30)
+            n = len(r.json().get("organic", [])) if r.status_code == 200 else 0
+            ok = r.status_code == 200
+            detail = "HTTP %d%s" % (r.status_code, "" if ok else ": " + r.text[:200])
+        except Exception as e:
+            ok, n, detail = False, 0, "error: " + str(e)[:150]
+    record_health("Google search (Serper)", "search-backend", ok, n, "source check: " + detail, run_id=0, run_type="check")
+    out.append({"source": "Google search (Serper)", "kind": "search-backend", "ok": ok, "items": n, "detail": detail})
+    try:
+        r = requests.get("https://news.google.com/rss/search?q=" + quote_plus("NCLT scheme of arrangement when:30d") +
+                         "&hl=en-IN&gl=IN&ceid=IN:en", headers=FEED_HEADERS, timeout=20)
+        n = len(feedparser.parse(r.content).entries)
+        ok, detail = r.status_code == 200 and n > 0, "HTTP %d, %d results" % (r.status_code, n)
+    except Exception as e:
+        ok, n, detail = False, 0, "error: " + str(e)[:150]
+    record_health("Google News (fallback search)", "search-backend", ok, n, "source check: " + detail,
+                  run_id=0, run_type="check")
+    out.append({"source": "Google News (fallback search)", "kind": "search-backend", "ok": ok, "items": n, "detail": detail})
+    return out
+
+
+def _source_check_thread():
+    try:
+        results = run_source_check()
+        LAST_SOURCE_CHECK["results"] = results
+        LAST_SOURCE_CHECK["finished"] = datetime.utcnow()
+    finally:
+        check_lock.release()
+
+
+@app.route("/api/sourcecheck")
+def source_check():
+    """Starts a check of every source in the background (it takes a minute or two, longer
+    than the web worker's timeout). Limited to once every 30 minutes; results are shown
+    here once finished, and in /api/health and on the dashboard."""
+    last = LAST_SOURCE_CHECK["at"]
+    if check_lock.locked():
+        return jsonify({"status": "running", "started_at": last.isoformat() if last else None}), 202
+    if last and (datetime.utcnow() - last) < timedelta(minutes=SOURCE_CHECK_COOLDOWN_MIN):
+        res = LAST_SOURCE_CHECK.get("results") or []
+        return jsonify({"status": "done", "started_at": last.isoformat(),
+                        "finished_at": LAST_SOURCE_CHECK["finished"].isoformat() if LAST_SOURCE_CHECK.get("finished") else None,
+                        "total": len(res), "failing": len([r for r in res if not r["ok"]]), "results": res})
+    check_lock.acquire()
+    LAST_SOURCE_CHECK["at"] = datetime.utcnow()
+    LAST_SOURCE_CHECK["results"] = None
+    threading.Thread(target=_source_check_thread, daemon=True).start()
+    return jsonify({"status": "started", "started_at": LAST_SOURCE_CHECK["at"].isoformat()}), 202
 
 @app.route("/api/export")
 def export_doc():
@@ -1167,12 +1726,22 @@ def trigger_sweep():
     threading.Thread(target=run_sweep).start()
     return jsonify({"status": "Sweep started", "time": datetime.utcnow().isoformat()})
 
+@app.route("/api/feeds", methods=["POST"])
+def trigger_feeds():
+    if sweep_lock.locked():
+        return jsonify({"status": "A run is already in progress. Please wait."}), 409
+    threading.Thread(target=run_feeds).start()
+    return jsonify({"status": "Feeds run started", "time": datetime.utcnow().isoformat()})
+
+
 init_db()
-scheduler = BackgroundScheduler()
+scheduler = BackgroundScheduler(timezone="UTC")
 scheduler.add_job(run_sweep, "interval", hours=SWEEP_INTERVAL_HOURS, id="main_sweep",
                   next_run_time=datetime.utcnow() + timedelta(minutes=2))
+scheduler.add_job(run_feeds, "cron", hour=FEEDS_RUN_HOURS, minute=20, id="feeds_run")
 scheduler.start()
-logger.info("v5-final started. Sweeps every %d hours.", SWEEP_INTERVAL_HOURS)
+logger.info("v6 started. Full sweep every %d hours; feeds run at hours %s, minute 20 UTC.",
+            SWEEP_INTERVAL_HOURS, FEEDS_RUN_HOURS)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=PORT, debug=False)
