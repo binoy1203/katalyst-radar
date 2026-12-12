@@ -296,6 +296,85 @@
             color: var(--ink);
         }
 
+        .health-banner {
+            max-width: 1100px;
+            margin: 1.2rem auto 0;
+            padding: 0 2rem;
+            display: none;
+        }
+
+        .health-box {
+            border: 1px solid #e3b9ab;
+            border-left: 4px solid var(--accent);
+            background: #fbefea;
+            padding: 0.9rem 1.2rem;
+        }
+
+        .health-box.warning { border-color: #e6d3a3; border-left-color: var(--medium); background: #fbf6e8; }
+
+        .health-title {
+            font-family: Georgia, 'Times New Roman', serif;
+            font-size: 1.05rem;
+            font-weight: 600;
+            margin-bottom: 0.4rem;
+        }
+
+        .health-msg { font-size: 0.86rem; line-height: 1.55; margin-bottom: 0.35rem; }
+
+        .health-link {
+            font-size: 0.78rem;
+            color: var(--accent);
+            cursor: pointer;
+            text-decoration: underline;
+            background: none;
+            border: none;
+            padding: 0;
+            font-family: inherit;
+        }
+
+        .health-panel {
+            max-width: 1100px;
+            margin: 1rem auto 0;
+            padding: 0 2rem;
+            display: none;
+        }
+
+        .health-table {
+            width: 100%;
+            border-collapse: collapse;
+            background: white;
+            border: 1px solid var(--border);
+            font-size: 0.8rem;
+        }
+
+        .health-table th {
+            text-align: left;
+            font-size: 0.68rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--muted);
+            padding: 0.5rem 0.7rem;
+            border-bottom: 1px solid var(--border);
+            background: var(--paper-warm);
+        }
+
+        .health-table td { padding: 0.4rem 0.7rem; border-bottom: 1px solid #eee9df; vertical-align: top; }
+        .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+        .dot-ok { background: var(--low); }
+        .dot-bad { background: var(--accent); }
+
+        .health-pill {
+            font-size: 0.72rem;
+            padding: 0.25rem 0.6rem;
+            border: 1px solid var(--border);
+            background: white;
+            cursor: pointer;
+            letter-spacing: 0.03em;
+        }
+
+        .health-pill.ok { color: var(--low); }
+        .health-pill.bad { color: var(--accent); border-color: var(--accent-light); }
+
         @media (max-width: 700px) {
             .header-inner { flex-direction: column; align-items: flex-start; gap: 0.5rem; }
             .header-meta { text-align: left; }
@@ -333,10 +412,15 @@
             <span class="stat-value" id="todayCount">--</span>
             <span class="stat-label">New Today</span>
         </div>
+        <button class="health-pill" id="healthPill" onclick="toggleHealthPanel()">Sources: checking...</button>
         <button class="sweep-btn" id="sweepBtn" onclick="triggerSweep()">Run Sweep Now</button>
         <button class="sweep-btn" style="background:#5a3a1a" onclick="exportDoc()">Export to Word</button>
     </div>
 </div>
+
+<div class="health-banner" id="healthBanner"></div>
+
+<div class="health-panel" id="healthPanel"></div>
 
 <div class="filters">
     <div class="filter-row">
@@ -432,6 +516,79 @@
                 }
             })
             .catch(function(e) { console.error("Stats error:", e); });
+    }
+
+    var lastHealth = null;
+
+    function fmtAgo(iso) {
+        if (!iso) return "never";
+        var h = (new Date() - new Date(iso + "Z")) / 3600000;
+        if (h < 1) return Math.max(1, Math.round(h * 60)) + " min ago";
+        if (h < 48) return Math.round(h) + "h ago";
+        return Math.round(h / 24) + " days ago";
+    }
+
+    function loadHealth() {
+        fetch(API_BASE + "/api/health")
+            .then(function(r) { return r.json(); })
+            .then(function(h) {
+                lastHealth = h;
+                var pill = document.getElementById("healthPill");
+                var failing = 0;
+                for (var i = 0; i < h.sources.length; i++) if (!h.sources[i].ok) failing++;
+                if (h.status === "ok") {
+                    pill.className = "health-pill ok";
+                    pill.textContent = "Sources: all " + h.sources.length + " working";
+                } else {
+                    pill.className = "health-pill bad";
+                    pill.textContent = "Sources: " + (failing ? failing + " failing" : "check warnings");
+                }
+                var banner = document.getElementById("healthBanner");
+                if (!h.warnings.length) { banner.style.display = "none"; banner.innerHTML = ""; }
+                else {
+                    var cls = h.status === "error" ? "health-box" : "health-box warning";
+                    var html = '<div class="' + cls + '"><div class="health-title">The Radar is not seeing all its sources</div>';
+                    for (var j = 0; j < h.warnings.length; j++) html += '<div class="health-msg">' + esc(h.warnings[j].message) + '</div>';
+                    html += '<button class="health-link" onclick="toggleHealthPanel(true)">Show every source</button></div>';
+                    banner.innerHTML = html;
+                    banner.style.display = "block";
+                }
+                if (document.getElementById("healthPanel").style.display === "block") renderHealthPanel();
+            })
+            .catch(function(e) { console.error("Health error:", e); });
+    }
+
+    function renderHealthPanel() {
+        var h = lastHealth;
+        var panel = document.getElementById("healthPanel");
+        if (!h) { panel.innerHTML = "<p>Loading...</p>"; return; }
+        var full = h.runs.full, feeds = h.runs.feeds;
+        var html = '<div style="font-size:0.8rem;color:#6b6560;margin-bottom:0.5rem">';
+        html += 'Last full sweep: ' + (full ? fmtAgo(full.started_at) + ' (' + esc(full.status || '') + ')' : 'none yet');
+        html += ' &nbsp;|&nbsp; Last feeds run: ' + (feeds ? fmtAgo(feeds.started_at) + ' (' + esc(feeds.status || '') + ')' : 'none yet');
+        if (h.running) html += ' &nbsp;|&nbsp; A run is in progress';
+        html += '</div><table class="health-table"><tr><th>Source</th><th>Type</th><th>Items</th><th>Checked</th><th>Detail</th></tr>';
+        var order = {"search-backend": 0, "exchange": 1, "rss": 2, "page": 3, "search": 4};
+        var rows = h.sources.slice().sort(function(a, b) {
+            if (a.ok !== b.ok) return a.ok - b.ok;
+            return (order[a.kind] || 9) - (order[b.kind] || 9) || a.source.localeCompare(b.source);
+        });
+        for (var i = 0; i < rows.length; i++) {
+            var s = rows[i];
+            html += '<tr><td><span class="dot ' + (s.ok ? 'dot-ok' : 'dot-bad') + '"></span>' + esc(s.source) + '</td>';
+            html += '<td>' + esc(s.kind) + '</td><td>' + (s.items || 0) + '</td><td>' + fmtAgo(s.checked_at) + '</td>';
+            html += '<td>' + esc(s.detail || '') + '</td></tr>';
+        }
+        if (!rows.length) html += '<tr><td colspan="5">No source results yet. They appear after the first run.</td></tr>';
+        html += '</table>';
+        panel.innerHTML = html;
+    }
+
+    function toggleHealthPanel(forceOpen) {
+        var panel = document.getElementById("healthPanel");
+        var open = forceOpen === true ? true : panel.style.display !== "block";
+        panel.style.display = open ? "block" : "none";
+        if (open) renderHealthPanel();
     }
 
     function onPeriodChange() {
@@ -569,6 +726,7 @@
                     btn.disabled = false;
                     btn.textContent = "Run Sweep Now";
                     loadStats();
+                    loadHealth();
                     loadJudgments(1);
                 }, 60000);
             })
@@ -607,7 +765,9 @@
 
     document.addEventListener("DOMContentLoaded", function() {
         loadStats();
+        loadHealth();
         loadJudgments(1);
+        setInterval(loadHealth, 120000);
     });
 </script>
 
