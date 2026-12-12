@@ -461,7 +461,6 @@ RSS_FEEDS = [
     ("https://www.livelaw.in/category/corporate-law/google_feeds.xml", "LiveLaw Corporate", False),
     (gnews_site_feed("site:barandbench.com"), "Bar and Bench", False),  # own feed is empty
     ("https://www.scconline.com/blog/feed/", "SCC Online Blog", False),
-    (gnews_site_feed("site:mondaq.com India"), "Mondaq India", False),  # own feed 404
     ("https://indiacorplaw.in/feed", "IndiaCorpLaw", False),
     # Tax and compliance
     ("https://www.taxmann.com/post/blog/feed/", "Taxmann", False),
@@ -1459,7 +1458,9 @@ def build_health():
         JOIN (SELECT source, MAX(id) AS mid FROM source_health GROUP BY source) m ON h.id = m.mid
         ORDER BY h.kind, h.source""").fetchall()
     conn.close()
-    sources = [dict(r) for r in rows if (_age_hours(r["checked_at"]) or 0) <= 72]
+    configured = {name for _, name, _ in RSS_FEEDS} | {name for _, name in NSE_FEEDS}
+    sources = [dict(r) for r in rows if (_age_hours(r["checked_at"]) or 0) <= 72
+               and (r["kind"] not in ("rss", "exchange") or r["source"] in configured)]
     warnings = []
 
     def warn(level, msg):
