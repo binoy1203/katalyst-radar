@@ -255,13 +255,7 @@ def google_news_search(query, num=10, recent_only=True):
             raise RuntimeError("HTTP %d" % resp.status_code)
         feed = feedparser.parse(resp.content)
         for e in feed.entries[:num]:
-            title = e.get("title", "")
-            publisher = ""
-            src = e.get("source")
-            if src:
-                publisher = src.get("title", "") if hasattr(src, "get") else ""
-            if publisher and title.endswith(" - " + publisher):
-                title = title[: -len(" - " + publisher)]
+            title, publisher = gnews_title(e)
             results.append({"title": title, "url": e.get("link", ""),
                             "snippet": title + ". Reported by " + (publisher or "Google News") + ".",
                             "source": "Google News", "no_fetch": True})
@@ -287,6 +281,31 @@ def search_backend():
     return "no search backend"
 
 
+def feed_problem(status, feed):
+    """Why a feed gave nothing: HTTP error, an HTML page where the feed used to be, or a valid but empty feed."""
+    if status != 200:
+        return "HTTP %s" % status
+    if feed.get("version") or feed.get("feed", {}).get("title"):
+        return "HTTP 200, valid feed but empty"
+    return "HTTP 200, not a feed (page moved?)"
+
+
+def gnews_title(entry):
+    title = entry.get("title", "")
+    publisher = ""
+    src = entry.get("source")
+    if src and hasattr(src, "get"):
+        publisher = src.get("title", "")
+    if publisher and title.endswith(" - " + publisher):
+        title = title[: -len(" - " + publisher)]
+    return title, publisher
+
+
+def gnews_site_feed(query):
+    """A Google News RSS search used as a feed, for sites that no longer publish a working RSS feed."""
+    return "https://news.google.com/rss/search?q=" + quote_plus(query + " when:3d") + "&hl=en-IN&gl=IN&ceid=IN:en"
+
+
 def fetch_rss_feed(feed_url, source_name, prefilter=False, max_items=150):
     """Read an RSS/Atom feed with browser headers. Keeps every entry published in the last
     RSS_MAX_AGE_DAYS (not just the newest 20) and records the feed's health."""
@@ -298,11 +317,10 @@ def fetch_rss_feed(feed_url, source_name, prefilter=False, max_items=150):
         feed = feedparser.parse(resp.content)
         entries = feed.entries
         if status != 200 or not entries:
-            record_health(source_name, "rss", False, 0,
-                          "HTTP %s, %d entries%s" % (status, len(entries),
-                          ", not a feed (page moved?)" if status == 200 else ""))
+            record_health(source_name, "rss", False, 0, feed_problem(status, feed))
             return results
         cutoff = datetime.utcnow() - timedelta(days=RSS_MAX_AGE_DAYS)
+        via_gnews = "news.google.com" in feed_url
         for entry in entries[:max_items]:
             published = entry.get("published_parsed") or entry.get("updated_parsed")
             if published:
@@ -311,6 +329,13 @@ def fetch_rss_feed(feed_url, source_name, prefilter=False, max_items=150):
                         continue
                 except (TypeError, ValueError):
                     pass
+            if via_gnews:
+                # Google News links redirect in the browser only; classify on the headline.
+                title, publisher = gnews_title(entry)
+                results.append({"title": title, "url": entry.get("link", ""),
+                                "snippet": title + ". Reported by " + (publisher or source_name) + ".",
+                                "source": source_name, "prefilter": prefilter, "no_fetch": True})
+                continue
             results.append({
                 "title": entry.get("title", ""),
                 "url": entry.get("link", ""),
@@ -434,9 +459,9 @@ RSS_FEEDS = [
     ("https://www.livelaw.in/category/top-stories/google_feeds.xml", "LiveLaw Top Stories", False),
     ("https://www.livelaw.in/category/tax-cases/google_feeds.xml", "LiveLaw Tax", False),
     ("https://www.livelaw.in/category/corporate-law/google_feeds.xml", "LiveLaw Corporate", False),
-    ("https://www.barandbench.com/feed", "Bar and Bench", False),
-    ("https://www.scconline.com/blog/post/feed/", "SCC Online Blog", False),
-    ("https://www.mondaq.com/india/feeds/rss/latest", "Mondaq India", False),
+    (gnews_site_feed("site:barandbench.com"), "Bar and Bench", False),  # own feed is empty
+    ("https://www.scconline.com/blog/feed/", "SCC Online Blog", False),
+    (gnews_site_feed("site:mondaq.com India"), "Mondaq India", False),  # own feed 404
     ("https://indiacorplaw.in/feed", "IndiaCorpLaw", False),
     # Tax and compliance
     ("https://www.taxmann.com/post/blog/feed/", "Taxmann", False),
@@ -444,32 +469,25 @@ RSS_FEEDS = [
     ("https://taxguru.in/income-tax/feed", "TaxGuru Income Tax", False),
     ("https://taxguru.in/company-law/feed", "TaxGuru Company Law", False),
     ("https://taxguru.in/sebi/feed", "TaxGuru SEBI", False),
-    ("https://taxguru.in/fema/feed", "TaxGuru FEMA", False),
     ("https://taxguru.in/corporate-law/feed", "TaxGuru Corporate", False),
     ("https://www.thetaxtalk.com/feed", "The Tax Talk", False),
     ("https://tax.cyrilamarchandblogs.com/feed/", "CAM Tax Blog", False),
-    ("https://incometaxindia.gov.in/_layouts/15/Dit/Pages/Rss.aspx?List=Latest+Tax+Updates", "CBDT Updates", False),
     # Law firm blogs
     ("https://corporate.cyrilamarchandblogs.com/feed/", "CAM Blog", False),
-    ("https://www.nishithdesai.com/feed", "Nishith Desai", False),
-    ("https://erfrequently.com/feed/", "ER Frequently (S&R)", False),
     # Business newspapers (Business Standard renumbered its feeds)
     ("https://www.livemint.com/rss/companies", "Livemint Companies", True),
     ("https://www.livemint.com/rss/money", "Livemint Money", True),
-    ("https://www.livemint.com/rss/legal", "Livemint Legal", False),
     ("https://economictimes.indiatimes.com/rssfeedstopstories.cms", "Economic Times", True),
     ("https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", "ET Markets", True),
     ("https://www.business-standard.com/rss/companies-101.rss", "BS Companies", True),
     ("https://www.business-standard.com/rss/markets-106.rss", "BS Markets", True),
-    ("https://www.moneycontrol.com/rss/business.xml", "Moneycontrol", True),
-    ("https://www.financialexpress.com/feed/", "Financial Express", True),
+    (gnews_site_feed("site:moneycontrol.com business"), "Moneycontrol", True),  # own feed blocked
+    (gnews_site_feed("site:financialexpress.com industry OR market"), "Financial Express", True),  # own feed 410
     ("https://www.thehindubusinessline.com/companies/feeder/default.rss", "Hindu BusinessLine", True),
-    ("https://www.fortuneindia.com/rss/enterprise", "Fortune India", True),
-    # Professional bodies
-    ("https://www.icai.org/rss/rss_feed.html", "ICAI", False),
+    (gnews_site_feed("site:fortuneindia.com"), "Fortune India", True),  # own feed 404
     # Deal trackers and M&A news
-    ("https://www.vccircle.com/feed", "VCCircle", False),
-    ("https://entrackr.com/feed", "Entrackr", False),
+    (gnews_site_feed("site:vccircle.com"), "VCCircle", False),  # own feed 404
+    (gnews_site_feed("site:entrackr.com"), "Entrackr", False),  # own feed 404
 ]
 
 NEWS_KEYWORDS = [
@@ -546,7 +564,10 @@ def fetch_nse_feed(feed_url, source_name):
         feed = feedparser.parse(resp.content)
         entries = feed.entries
         if status != 200 or not entries:
-            record_health(source_name, "exchange", False, 0, "HTTP %s, %d entries" % (status, len(entries)))
+            problem = feed_problem(status, feed)
+            empty_ok = problem.endswith("valid feed but empty")
+            record_health(source_name, "exchange", empty_ok, 0,
+                          "valid feed, nothing filed yet today" if empty_ok else problem)
             return results
         picked = []
         for e in entries:
@@ -1510,10 +1531,12 @@ LAST_SOURCE_CHECK = {"at": None}
 def _probe_feed(url, name, kind):
     try:
         resp = requests.get(url, headers=FEED_HEADERS, timeout=30)
-        n = len(feedparser.parse(resp.content).entries)
+        parsed = feedparser.parse(resp.content)
+        n = len(parsed.entries)
         ok = resp.status_code == 200 and n > 0
-        detail = "HTTP %d, %d entries%s" % (resp.status_code, n,
-                 ", not a feed (page moved?)" if resp.status_code == 200 and n == 0 else "")
+        detail = "HTTP %d, %d entries" % (resp.status_code, n) if n else feed_problem(resp.status_code, parsed)
+        if not ok and kind == "exchange" and detail.endswith("valid feed but empty"):
+            ok, detail = True, "valid feed, nothing filed yet today"
     except Exception as e:
         ok, n, detail = False, 0, "error: " + str(e)[:150]
     record_health(name, kind, ok, n, "source check: " + detail, run_id=0, run_type="check")
